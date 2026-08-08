@@ -1,0 +1,14 @@
+[Unit]
+Description=Twitter RSS relay QQ bot
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/tweet_bot
+EnvironmentFile=/home/ubuntu/tweet_bot/.env
+ExecStart=/usr/bin/python3 /home/ubuntu/tweet_bot/tweet_bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RSSHub -> DeepSeek translated Twitter relay for NapCat/OneBot 11."""
+"""RSSHub -> DeepSeek translated Twitter relay for the official QQ Bot API."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ ROOT = Path(os.getenv("TWEET_BOT_HOME", "/home/ubuntu/tweet_bot"))
 SUBSCRIPTIONS = Path(os.getenv("SUBSCRIPTIONS_FILE", str(ROOT / "subscriptions.json")))
 STATE_DIR = Path(os.getenv("STATE_DIR", str(ROOT / "last_sent")))
 RSSHUB_BASE = os.getenv("RSSHUB_BASE", "http://localhost:1200").rstrip("/")
-NAPCAT_HTTP = os.getenv("NAPCAT_HTTP", "http://localhost:3001").rstrip("/")
-NAPCAT_WS = os.getenv("NAPCAT_WS", "ws://localhost:3001")
+QQ_API_BASE = os.getenv("QQ_API_BASE", "https://api.sgroup.qq.com").rstrip("/")
+QQ_APP_ID = os.getenv("QQ_APP_ID", "")
+QQ_CLIENT_SECRET = os.getenv("QQ_CLIENT_SECRET", "")
+QQ_GATEWAY = os.getenv("QQ_GATEWAY", "wss://api.sgroup.qq.com/websocket")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 SEND_EXISTING = os.getenv("SEND_EXISTING", "false").lower() == "true"
 DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "")
@@ -114,8 +117,33 @@ async def translate(text: str, session: aiohttp.ClientSession) -> str:
         return text
 
 
-async def send_message(group_id: int, message: list[dict[str, Any]], session: aiohttp.ClientSession) -> None:
-    async with session.post(f"{NAPCAT_HTTP}/send_group_msg", json={"group_id": group_id, "message": message}, timeout=30) as response:
+class QQToken:
+    def __init__(self) -> None:
+        self.value = ""
+        self.expires_at = 0.0
+
+    async def get(self, session: aiohttp.ClientSession) -> str:
+        if self.value and time.time() < self.expires_at - 60:
+            return self.value
+        async with session.post("https://bots.qq.com/app/getAppAccessToken", json={"appId": QQ_APP_ID, "clientSecret": QQ_CLIENT_SECRET}, timeout=30) as response:
+            response.raise_for_status()
+            data = await response.json()
+        self.value = data["access_token"]
+        self.expires_at = time.time() + int(data.get("expires_in", 7200))
+        return self.value
+
+
+TOKEN = QQToken()
+
+
+async def send_message(group_id: str, text: str, session: aiohttp.ClientSession, msg_id: str | None = None, msg_type: int = 0, media_url: str | None = None) -> None:
+    token = await TOKEN.get(session)
+    payload: dict[str, Any] = {"content": text, "msg_type": 0}
+    if msg_type:
+        payload = {"msg_type": msg_type, "media": {"file_url": media_url}}
+    if msg_id:
+        payload["msg_id"] = msg_id
+    async with session.post(f"{QQ_API_BASE}/v2/groups/{group_id}/messages", json=payload, headers={"Authorization": f"QQBot {token}", "X-Union-Appid": QQ_APP_ID}, timeout=30) as response:
         response.raise_for_status()
 
 
@@ -138,20 +166,20 @@ async def poll_once(session: aiohttp.ClientSession) -> None:
                 state_file.write_text(tweets[-1].tweet_id, encoding="utf-8")
             for tweet in new:
                 translated = await translate(tweet.text, session)
-                message: list[dict[str, Any]] = [{"type": "text", "data": {"text": f"📌 {tweet.author} 新推文\n\n【原文】\n{tweet.text}\n\n【中文翻译】\n{translated}\n\n{tweet.link}"}}]
-                for url in tweet.images:
-                    message.append({"type": "image", "data": {"file": url}})
-                for url in tweet.videos:
-                    message.append({"type": "video", "data": {"file": url}})
+                message = f"📌 {tweet.author} 新推文\n\n【原文】\n{tweet.text}\n\n【中文翻译】\n{translated}\n\n{tweet.link}"
                 for group_id in config.get("groups", []):
-                    await send_message(int(group_id), message, session)
+                    await send_message(str(group_id), message, session)
+                    for url in tweet.images:
+                        await send_message(str(group_id), "", session, msg_type=1, media_url=url)
+                    for url in tweet.videos:
+                        await send_message(str(group_id), "", session, msg_type=2, media_url=url)
                 state_file.parent.mkdir(parents=True, exist_ok=True)
                 state_file.write_text(tweet.tweet_id, encoding="utf-8")
         except Exception:
             log.exception("poll failed for %s", handle)
 
 
-async def command_reply(group_id: int, text: str, session: aiohttp.ClientSession) -> None:
+async def command_reply(group_id: str, text: str, session: aiohttp.ClientSession, msg_id: str | None = None) -> None:
     parts = text.strip().split(maxsplit=1)
     command = parts[0] if parts else ""
     subscriptions = load_subscriptions()
@@ -180,23 +208,40 @@ async def command_reply(group_id: int, text: str, session: aiohttp.ClientSession
         reply = "本群订阅：\n" + ("\n".join(rows) if rows else "暂无")
     else:
         return
-    await send_message(group_id, [{"type": "text", "data": {"text": reply}}], session)
+    await send_message(group_id, reply, session, msg_id)
 
 
 async def websocket_loop(session: aiohttp.ClientSession) -> None:
     while True:
+        heartbeat_task: asyncio.Task[None] | None = None
         try:
-            async with websockets.connect(NAPCAT_WS, ping_interval=20, ping_timeout=20) as ws:
+            token = await TOKEN.get(session)
+            async with websockets.connect(QQ_GATEWAY, ping_interval=None) as ws:
                 async for event in ws:
                     if isinstance(event, bytes):
                         event = event.decode()
                     data = json.loads(event)
-                    if data.get("post_type") == "message" and data.get("message_type") == "group":
-                        text = data.get("raw_message") or data.get("message", "")
-                        await command_reply(int(data["group_id"]), text, session)
+                    op = data.get("op")
+                    if op == 10:
+                        await ws.send(json.dumps({"op": 2, "d": {"token": f"QQBot {token}", "intents": 1 << 25, "shard": [0, 1], "properties": {"$os": "linux", "$browser": "qq-tweet-bot", "$device": "qq-tweet-bot"}}}))
+                        heartbeat = data["d"].get("heartbeat_interval", 45000) / 1000
+                        async def beat() -> None:
+                            while True:
+                                await asyncio.sleep(heartbeat)
+                                await ws.send(json.dumps({"op": 1, "d": None}))
+                        heartbeat_task = asyncio.create_task(beat())
+                    elif op == 0 and data.get("t") == "GROUP_AT_MESSAGE_CREATE":
+                        payload = data.get("d", {})
+                        text = re.sub(r"^<@!?\d+>\s*", "", (payload.get("content") or "").strip())
+                        await command_reply(str(payload["group_openid"]), text, session, payload.get("id"))
+                    elif op == 7:
+                        break
         except Exception:
             log.exception("NapCat WebSocket disconnected; retrying")
             await asyncio.sleep(5)
+        finally:
+            if heartbeat_task:
+                heartbeat_task.cancel()
 
 
 async def main() -> None:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -23,6 +24,8 @@ import websockets
 ROOT = Path(os.getenv("TWEET_BOT_HOME", "/home/ubuntu/tweet_bot"))
 SUBSCRIPTIONS = Path(os.getenv("SUBSCRIPTIONS_FILE", str(ROOT / "subscriptions.json")))
 STATE_DIR = Path(os.getenv("STATE_DIR", str(ROOT / "last_sent")))
+MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/tmp/tweet_bot/img"))
+MEDIA_MAX_BYTES = int(os.getenv("MEDIA_MAX_BYTES", str(20 * 1024 * 1024)))
 RSSHUB_BASE = os.getenv("RSSHUB_BASE", "http://localhost:1200").rstrip("/")
 QQ_API_BASE = os.getenv("QQ_API_BASE", "https://api.sgroup.qq.com").rstrip("/")
 QQ_APP_ID = os.getenv("QQ_APP_ID", "")
@@ -136,15 +139,43 @@ class QQToken:
 TOKEN = QQToken()
 
 
-async def send_message(group_id: str, text: str, session: aiohttp.ClientSession, msg_id: str | None = None, msg_type: int = 0, media_url: str | None = None) -> None:
+async def send_message(group_id: str, text: str, session: aiohttp.ClientSession, msg_id: str | None = None, msg_type: int = 0, file_info: str | None = None) -> None:
     token = await TOKEN.get(session)
     payload: dict[str, Any] = {"content": text, "msg_type": 0}
     if msg_type:
-        payload = {"msg_type": msg_type, "media": {"file_url": media_url}}
+        payload = {"msg_type": msg_type, "media": {"file_info": file_info}}
     if msg_id:
         payload["msg_id"] = msg_id
     async with session.post(f"{QQ_API_BASE}/v2/groups/{group_id}/messages", json=payload, headers={"Authorization": f"QQBot {token}", "X-Union-Appid": QQ_APP_ID}, timeout=30) as response:
         response.raise_for_status()
+
+
+async def download_media(url: str, handle: str, tweet_id: str, index: int, session: aiohttp.ClientSession) -> Path:
+    suffix = Path(urlparse(url).path).suffix or ".bin"
+    path = MEDIA_DIR / handle / tweet_id / f"{index}{suffix}"
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    async with session.get(url, timeout=60) as response:
+        response.raise_for_status()
+        content_length = int(response.headers.get("Content-Length", "0") or 0)
+        if content_length and content_length > MEDIA_MAX_BYTES:
+            raise ValueError(f"media too large: {content_length} bytes")
+        data = await response.read()
+    if len(data) > MEDIA_MAX_BYTES:
+        raise ValueError(f"media too large: {len(data)} bytes")
+    path.write_bytes(data)
+    return path
+
+
+async def upload_media(group_id: str, path: Path, file_type: int, session: aiohttp.ClientSession) -> str:
+    token = await TOKEN.get(session)
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    payload = {"file_type": file_type, "file_data": encoded, "srv_send_msg": False}
+    async with session.post(f"{QQ_API_BASE}/v2/groups/{group_id}/files", json=payload, headers={"Authorization": f"QQBot {token}", "X-Union-Appid": QQ_APP_ID}, timeout=90) as response:
+        response.raise_for_status()
+        data = await response.json()
+    return data["file_info"]
 
 
 async def poll_once(session: aiohttp.ClientSession) -> None:
@@ -169,10 +200,17 @@ async def poll_once(session: aiohttp.ClientSession) -> None:
                 message = f"📌 {tweet.author} 新推文\n\n【原文】\n{tweet.text}\n\n【中文翻译】\n{translated}\n\n{tweet.link}"
                 for group_id in config.get("groups", []):
                     await send_message(str(group_id), message, session)
+                    media_index = 0
                     for url in tweet.images:
-                        await send_message(str(group_id), "", session, msg_type=1, media_url=url)
+                        media_index += 1
+                        path = await download_media(url, handle, tweet.tweet_id, media_index, session)
+                        file_info = await upload_media(str(group_id), path, 1, session)
+                        await send_message(str(group_id), "", session, msg_type=1, file_info=file_info)
                     for url in tweet.videos:
-                        await send_message(str(group_id), "", session, msg_type=2, media_url=url)
+                        media_index += 1
+                        path = await download_media(url, handle, tweet.tweet_id, media_index, session)
+                        file_info = await upload_media(str(group_id), path, 2, session)
+                        await send_message(str(group_id), "", session, msg_type=2, file_info=file_info)
                 state_file.parent.mkdir(parents=True, exist_ok=True)
                 state_file.write_text(tweet.tweet_id, encoding="utf-8")
         except Exception:

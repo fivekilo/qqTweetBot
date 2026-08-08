@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+import uuid
 import xml.etree.ElementTree as ET
 
 import aiohttp
@@ -139,11 +140,17 @@ class QQToken:
 TOKEN = QQToken()
 
 
+def _next_msg_seq() -> int:
+    return (int(time.time()) % 100000000 ^ int(uuid.uuid4().hex[:4], 16)) % 65536
+
+
 async def send_message(group_id: str, text: str, session: aiohttp.ClientSession, msg_id: str | None = None, msg_type: int = 0, file_info: str | None = None) -> None:
     token = await TOKEN.get(session)
-    payload: dict[str, Any] = {"content": text, "msg_type": 0}
+    msg_seq = _next_msg_seq()
     if msg_type:
-        payload = {"msg_type": msg_type, "media": {"file_info": file_info}}
+        payload: dict[str, Any] = {"msg_type": msg_type, "media": {"file_info": file_info}, "msg_seq": msg_seq}
+    else:
+        payload = {"content": text, "msg_type": 0, "msg_seq": msg_seq}
     if msg_id:
         payload["msg_id"] = msg_id
     async with session.post(f"{QQ_API_BASE}/v2/groups/{group_id}/messages", json=payload, headers={"Authorization": f"QQBot {token}", "X-Union-Appid": QQ_APP_ID}, timeout=30) as response:
@@ -205,12 +212,12 @@ async def poll_once(session: aiohttp.ClientSession) -> None:
                         media_index += 1
                         path = await download_media(url, handle, tweet.tweet_id, media_index, session)
                         file_info = await upload_media(str(group_id), path, 1, session)
-                        await send_message(str(group_id), "", session, msg_type=1, file_info=file_info)
+                        await send_message(str(group_id), "", session, msg_type=7, file_info=file_info)
                     for url in tweet.videos:
                         media_index += 1
                         path = await download_media(url, handle, tweet.tweet_id, media_index, session)
                         file_info = await upload_media(str(group_id), path, 2, session)
-                        await send_message(str(group_id), "", session, msg_type=2, file_info=file_info)
+                        await send_message(str(group_id), "", session, msg_type=7, file_info=file_info)
                 state_file.parent.mkdir(parents=True, exist_ok=True)
                 state_file.write_text(tweet.tweet_id, encoding="utf-8")
         except Exception:
@@ -221,7 +228,9 @@ async def command_reply(group_id: str, text: str, session: aiohttp.ClientSession
     parts = text.strip().split(maxsplit=1)
     command = parts[0] if parts else ""
     subscriptions = load_subscriptions()
-    if command in {"/订阅", "/subscribe"} and len(parts) == 2:
+    if command in {"/help", "/帮助", "/指令"}:
+        reply = "可用指令：\n/订阅 <用户名或Twitter/X URL>\n/取消订阅 <用户名或Twitter/X URL>\n/订阅列表\n/help"
+    elif command in {"/订阅", "/subscribe"} and len(parts) == 2:
         handle = parse_handle(parts[1])
         if not handle:
             reply = "格式：/订阅 <Twitter用户名或URL>"
